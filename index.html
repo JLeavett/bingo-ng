@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BINGO - Turn-Based Education Edition</title>
+    <script type="importmap">
+    {
+        "imports": {
+            "phaser": "https://esm.sh/phaser@3.70.0"
+        }
+    }
+    </script>
+    <style>
+        html, body { 
+            margin: 0; 
+            padding: 0; 
+            background-color: #000; 
+            overflow: hidden;
+            width: 100%;
+            height: 100%;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+        #game-container {
+            width: 100vw;
+            height: 100vh;
+        }
+    </style>
+</head>
+<body>
+    <div id="game-container"></div>
+    <script type="module">
+        import Phaser from 'phaser';
+
+        // --- CONFIG ---
+        const CONFIG = {
+            width: 1920,
+            height: 1080,
+            colors: {
+                background: 0x1A252F,
+                waterAccent: 0x2C3E50,
+                tile: 0xFFFFFF,      
+                text: '#2C3E50',
+                marked: 0xFFA500,     
+                glow: 0x3498DB,       
+                winner: 0xF1C40F
+            },
+            uniqueWords: [
+                'bang', 'hang', 'sang', 'gang', 'slang', 'sprang', 'king', 'wing', 'sing', 
+                'bring', 'thing', 'swing', 'sting', 'string', 'long', 'song', 'gong', 'among', 'along', 
+                'lung', 'hung', 'dung', 'rung', 'stung', 'slung', 'sung', 'fang'
+            ],
+            tileCount: 40,
+            gridSize: 4,
+            tileSize: 120
+        };
+
+        // --- ENTITIES: Tile ---
+        class Tile extends Phaser.GameObjects.Container {
+            constructor(scene, x, y, word) {
+                super(scene, x, y);
+                this.word = word;
+                this.isMarked = false;
+                this.onBoard = null;
+                this.gridPos = null;
+
+                const size = CONFIG.tileSize;
+                this.bg = scene.add.rectangle(0, 0, size, size, CONFIG.colors.tile).setStrokeStyle(2, 0xBDC3C7);
+                this.text = scene.add.text(0, 0, word, {
+                    fontFamily: 'Arial',
+                    fontSize: '24px',
+                    color: CONFIG.colors.text,
+                    fontWeight: 'bold',
+                    align: 'center',
+                    wordWrap: { width: size - 20 }
+                }).setOrigin(0.5);
+
+                this.add([this.bg, this.text]);
+                this.setSize(size, size);
+                this.setInteractive({ draggable: true });
+                scene.add.existing(this);
+            }
+
+            mark() {
+                this.isMarked = true;
+                this.bg.setFillStyle(CONFIG.colors.marked);
+                this.text.setVisible(false);
+            }
+        }
+
+        // --- ENTITIES: Board ---
+        class Board extends Phaser.GameObjects.Container {
+            constructor(scene, x, y, playerIndex) {
+                super(scene, x, y);
+                this.playerIndex = playerIndex;
+                this.gridSize = CONFIG.gridSize;
+                this.cells = Array(this.gridSize).fill(null).map(() => Array(this.gridSize).fill(null));
+                
+                this.boardSize = (CONFIG.tileSize + 15) * this.gridSize + 20;
+                this.bg = scene.add.rectangle(0, 0, this.boardSize, this.boardSize, 0x2C3E50, 0.4);
+                this.add(this.bg);
+
+                this.cellSpacing = CONFIG.tileSize + 15;
+                for (let row = 0; row < this.gridSize; row++) {
+                    for (let col = 0; col < this.gridSize; col++) {
+                        const cx = (col - (this.gridSize - 1) / 2) * this.cellSpacing;
+                        const cy = (row - (this.gridSize - 1) / 2) * this.cellSpacing;
+                        this.add(scene.add.rectangle(cx, cy, CONFIG.tileSize, CONFIG.tileSize, 0x34495E, 0.6).setStrokeStyle(1, 0xFFFFFF, 0.1));
+                    }
+                }
+
+                this.glow = scene.add.rectangle(0, 0, this.boardSize, this.boardSize, CONFIG.colors.glow, 0).setStrokeStyle(12, CONFIG.colors.glow, 1);
+                this.add(this.glow);
+                this.glow.setVisible(false);
+                scene.add.existing(this);
+            }
+
+            setGlow(active) {
+                this.glow.setVisible(active);
+                if (active) {
+                    this.scene.tweens.add({ targets: this.glow, alpha: { from: 0.3, to: 0.8 }, scale: { from: 1.0, to: 1.02 }, duration: 800, yoyo: true, repeat: -1 });
+                } else {
+                    this.scene.tweens.killTweensOf(this.glow);
+                    this.glow.setAlpha(0);
+                }
+            }
+
+            getClosestSlot(worldX, worldY) {
+                const localX = worldX - this.x;
+                const localY = worldY - this.y;
+                const col = Math.round(localX / this.cellSpacing + (this.gridSize - 1) / 2);
+                const row = Math.round(localY / this.cellSpacing + (this.gridSize - 1) / 2);
+                if (row >= 0 && row < this.gridSize && col >= 0 && col < this.gridSize) return { row, col };
+                return null;
+            }
+
+            getSlotPosition(row, col) {
+                return { x: this.x + (col - (this.gridSize - 1) / 2) * this.cellSpacing, y: this.y + (row - (this.gridSize - 1) / 2) * this.cellSpacing };
+            }
+
+            placeTile(tile, row, col) {
+                if (this.cells[row][col]) return false;
+                this.cells[row][col] = tile;
+                tile.gridPos = { row, col };
+                tile.onBoard = this;
+                return true;
+            }
+
+            removeTile(row, col) {
+                const tile = this.cells[row][col];
+                if (tile) { tile.gridPos = null; tile.onBoard = null; this.cells[row][col] = null; }
+            }
+
+            isFull() { return this.cells.every(row => row.every(cell => cell !== null)); }
+
+            checkWin() {
+                for (let r = 0; r < this.gridSize; r++) if (this.cells[r].every(t => t && t.isMarked)) return true;
+                for (let c = 0; c < this.gridSize; c++) {
+                    let win = true;
+                    for (let r = 0; r < this.gridSize; r++) if (!this.cells[r][c] || !this.cells[r][c].isMarked) { win = false; break; }
+                    if (win) return true;
+                }
+                let d1 = true, d2 = true;
+                for (let i = 0; i < this.gridSize; i++) {
+                    if (!this.cells[i][i] || !this.cells[i][i].isMarked) d1 = false;
+                    if (!this.cells[i][this.gridSize - 1 - i] || !this.cells[i][this.gridSize - 1 - i].isMarked) d2 = false;
+                }
+                return d1 || d2;
+            }
+
+            getWords() { return this.cells.flat().filter(t => t).map(t => t.word); }
+            getUnmarkedWords() { return this.cells.flat().filter(t => t && !t.isMarked).map(t => t.word); }
+        }
+
+        // --- SCENES: StartScene ---
+        class StartScene extends Phaser.Scene {
+            constructor() { super('StartScene'); }
+            create() {
+                this.cameras.main.setBackgroundColor(CONFIG.colors.background);
+                for (let i = 0; i < 15; i++) {
+                    const r = this.add.ellipse(Phaser.Math.Between(0, CONFIG.width), Phaser.Math.Between(0, CONFIG.height), Phaser.Math.Between(300, 600), Phaser.Math.Between(50, 100), 0x34495E, 0.15);
+                    this.tweens.add({ targets: r, x: '+=40', alpha: 0.05, duration: Phaser.Math.Between(5000, 10000), yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+                }
+                
+                const tx = CONFIG.width / 2, ty = 160;
+                this.add.text(tx + 12, ty + 12, 'BINGO', { fontFamily: 'Arial Black', fontSize: '180px', color: '#000000', letterSpacing: 15 }).setOrigin(0.5);
+                this.add.text(tx, ty, 'BINGO', { fontFamily: 'Arial Black', fontSize: '180px', color: '#FFFFFF', stroke: '#FFFFFF', strokeThickness: 30, letterSpacing: 15 }).setOrigin(0.5);
+                this.add.text(tx, ty, 'BINGO', { fontFamily: 'Arial Black', fontSize: '180px', color: '#FFD700', stroke: '#000000', strokeThickness: 15, letterSpacing: 15 }).setOrigin(0.5);
+
+                const instr = [
+                    'How to Play: Turn-Based Bingo', '',
+                    '1. Set Up Your Boards: Both players drag words onto their 4x4 grids.',
+                    '   Click "READY TO PLAY" when both grids are full.', '',
+                    '2. Turn Indicator: When it is your turn, your board will GLOW blue.', '',
+                    '3. Play:',
+                    '   • Press "RELEASE WORD" to hear your word announced (UK Accent).',
+                    '   • If you have it: Click the matching tile to mark it orange.',
+                    '   • If you DON\'T have it: Press "I CAN\'T GO" to switch turns.', '',
+                    '4. Win: First to get 4 in a row (horizontal, vertical, or diagonal) wins!'
+                ];
+
+                this.add.text(CONFIG.width / 2, 580, instr.join('\n'), {
+                    fontFamily: 'Arial', fontSize: '28px', color: '#FFD700', fontWeight: 'bold', align: 'left', lineSpacing: 10,
+                    backgroundColor: 'rgba(0,0,0,0.5)', padding: { x: 80, y: 40 }, wordWrap: { width: 1700 }
+                }).setOrigin(0.5);
+
+                this.createStartBtn(CONFIG.width / 2, 950, 'PLAY GAME', () => this.scene.start('GameScene'));
+            }
+
+            createStartBtn(x, y, label, callback) {
+                const btn = this.add.container(x, y);
+                const w = 400, h = 100;
+                const bg = this.add.graphics().fillStyle(0x3498DB, 1).fillRoundedRect(-w / 2, -h / 2, w, h, 30);
+                btn.setInteractive(new Phaser.Geom.Rectangle(-w / 2, -h / 2, w, h), Phaser.Geom.Rectangle.Contains);
+                btn.on('pointerdown', callback);
+                const txt = this.add.text(0, 0, label, { fontFamily: 'Arial', fontSize: '40px', color: '#FFFFFF', fontWeight: 'bold' }).setOrigin(0.5);
+                btn.add([bg, txt]);
+            }
+        }
+
+        // --- SCENES: GameScene ---
+        class GameScene extends Phaser.Scene {
+            constructor() { super('GameScene'); }
+            create() {
+                this.cameras.main.setBackgroundColor(CONFIG.colors.background);
+                this.gameState = 'setup';
+                this.youngestPlayerTurnCount = 0;
+                this.olderPlayerTurnCount = 0;
+                this.releasedWordsHistory = [];
+                this.attemptsThisTurn = 0;
+
+                this.setupUI();
+                this.board1 = new Board(this, CONFIG.width * 0.28, 480, 1);
+                this.board2 = new Board(this, CONFIG.width * 0.72, 480, 2);
+                this.spawnTiles();
+
+                this.input.on('dragstart', (p, obj) => { if (this.gameState === 'setup' && obj.onBoard) obj.onBoard.removeTile(obj.gridPos.row, obj.gridPos.col); });
+                this.input.on('drag', (p, obj, dx, dy) => { if (this.gameState === 'setup') { obj.x = dx; obj.y = dy; }});
+                this.input.on('dragend', (p, obj) => {
+                    if (this.gameState !== 'setup') return;
+                    let placed = false;
+                    [this.board1, this.board2].forEach(b => {
+                        const s = b.getClosestSlot(obj.x, obj.y);
+                        if (s && b.placeTile(obj, s.row, s.col)) {
+                            const pos = b.getSlotPosition(s.row, s.col);
+                            obj.x = pos.x; obj.y = pos.y; placed = true;
+                        }
+                    });
+                    this.checkReadyBtn();
+                });
+
+                this.input.on('gameobjectdown', (p, obj) => { if (this.gameState === 'playing' && obj instanceof Tile) this.handleClick(obj); });
+            }
+
+            setupUI() {
+                const tx = CONFIG.width / 2, ty = 70;
+                this.add.text(tx + 6, ty + 6, 'BINGO', { fontFamily: 'Arial Black', fontSize: '100px', color: '#000' }).setOrigin(0.5);
+                this.add.text(tx, ty, 'BINGO', { fontFamily: 'Arial Black', fontSize: '100px', color: '#FFD700', stroke: '#000', strokeThickness: 10 }).setOrigin(0.5);
+                
+                this.readyBtn = this.createBtn(CONFIG.width / 2, 1025, 'READY TO PLAY', () => this.startGame()).setVisible(false);
+                this.releaseBtn = this.createBtn(CONFIG.width / 2 - 220, 1025, 'RELEASE WORD', () => this.releaseWord()).setVisible(false);
+                this.cantBtn = this.createBtn(CONFIG.width / 2 + 220, 1025, "I CAN'T GO", () => this.endTurn()).setVisible(false);
+                this.statusText = this.add.text(CONFIG.width / 2, 820, '', { fontFamily: 'Arial', fontSize: '52px', fontWeight: 'bold', color: '#FFF' }).setOrigin(0.5);
+            }
+
+            spawnTiles() {
+                const pool = Phaser.Utils.Array.Shuffle([...CONFIG.uniqueWords, ...Phaser.Utils.Array.Shuffle([...CONFIG.uniqueWords]).slice(0, 12)]);
+                this.tiles = pool.map((w, i) => {
+                    let tx, ty;
+                    if (i < 10) { tx = 85; ty = 180 + i * 75; }
+                    else if (i < 20) { tx = CONFIG.width - 85; ty = 180 + (i - 10) * 75; }
+                    else { const bi = i - 20; tx = 350 + (bi % 10) * 135; ty = 810 + Math.floor(bi / 10) * 75; }
+                    return new Tile(this, tx, ty, w).setScale(0.65);
+                });
+            }
+
+            checkReadyBtn() { this.readyBtn.setVisible(this.gameState === 'setup' && this.board1.isFull() && this.board2.isFull()); }
+
+            startGame() {
+                this.gameState = 'youngest_select';
+                this.readyBtn.setVisible(false);
+                this.statusText.setText('Who is the youngest player?');
+                const b1 = this.createBtn(CONFIG.width / 2 - 200, 1010, 'PLAYER 1', () => this.setPlayer(1));
+                const b2 = this.createBtn(CONFIG.width / 2 + 200, 1010, 'PLAYER 2', () => this.setPlayer(2));
+                this.youngBtns = [b1, b2];
+                this.tiles.forEach(t => t.onBoard ? t.disableInteractive().setScale(1) : t.destroy());
+            }
+
+            setPlayer(p) {
+                this.youngestPlayer = p; this.youngBtns.forEach(b => b.destroy());
+                this.currentPlayer = p; this.gameState = 'playing';
+                this.releaseBtn.setVisible(true); this.cantBtn.setVisible(true);
+                this.updateUI();
+            }
+
+            updateUI() {
+                this.statusText.setText(`Player ${this.currentPlayer}'s Turn`);
+                this.board1.setGlow(this.currentPlayer === 1); this.board2.setGlow(this.currentPlayer === 2);
+                this.attemptsThisTurn = 0;
+            }
+
+            releaseWord() {
+                if (this.currentWord) { this.speak(this.currentWord); return; }
+                const board = this.currentPlayer === 1 ? this.board1 : this.board2;
+                const unmarked = board.getUnmarkedWords(), allOnBoard = board.getWords();
+                const offBoard = CONFIG.uniqueWords.filter(w => !allOnBoard.includes(w));
+                let word, shouldHave = false;
+
+                if (this.currentPlayer === this.youngestPlayer) {
+                    this.youngestPlayerTurnCount++;
+                    shouldHave = [1, 3, 5, 8].includes(this.youngestPlayerTurnCount) || Math.random() < 0.67;
+                } else {
+                    this.olderPlayerTurnCount++; shouldHave = Math.random() < 0.67;
+                }
+
+                if (shouldHave && unmarked.length > 0) {
+                    const v = unmarked.filter(w => !this.releasedWordsHistory.includes(w));
+                    word = Phaser.Utils.Array.GetRandom(v.length > 0 ? v : unmarked);
+                } else {
+                    const v = offBoard.filter(w => !this.releasedWordsHistory.includes(w));
+                    word = Phaser.Utils.Array.GetRandom(v.length > 0 ? v : (offBoard.length > 0 ? offBoard : CONFIG.uniqueWords));
+                }
+
+                this.releasedWordsHistory.push(word);
+                if (this.releasedWordsHistory.length > 7) this.releasedWordsHistory.shift();
+                this.currentWord = word; this.statusText.setText('Listen...'); this.speak(word);
+                board.cells.flat().forEach(t => { if (t && !t.isMarked) t.setInteractive(); });
+            }
+
+            handleClick(tile) {
+                const board = this.currentPlayer === 1 ? this.board1 : this.board2;
+                if (tile.onBoard !== board || !this.currentWord) return;
+                if (tile.word === this.currentWord) {
+                    tile.mark(); this.currentWord = null;
+                    if (board.checkWin()) { this.gameState = 'ended'; this.releaseBtn.setVisible(false); this.cantBtn.setVisible(false); this.statusText.setText(`PLAYER ${this.currentPlayer} WINS!`); this.flashWin(board); }
+                    else this.endTurn();
+                } else if (++this.attemptsThisTurn >= 2) { this.currentWord = null; this.endTurn(); }
+                else { this.statusText.setText('Try again!'); this.time.delayedCall(1500, () => { if (this.currentWord) this.statusText.setText('Listen...'); }); }
+            }
+
+            endTurn() { this.board1.cells.flat().forEach(t => t?.disableInteractive()); this.board2.cells.flat().forEach(t => t?.disableInteractive()); this.currentWord = null; this.currentPlayer = this.currentPlayer === 1 ? 2 : 1; this.updateUI(); }
+
+            flashWin(b) {
+                const c = this.add.container(b.x, b.y);
+                c.add([this.add.rectangle(0,0,600,200,0x1A252F,0.9).setStrokeStyle(10,0xF1C40F), this.add.text(0,0,'WINNER!',{fontFamily:'Arial',fontSize:'100px',fontWeight:'bold',color:'#F1C40F'}).setOrigin(0.5)]);
+                c.setScale(0); this.tweens.add({targets:c,scale:1,duration:500,ease:'Back.easeOut'});
+            }
+
+            speak(word) {
+                if (!window.speechSynthesis) return;
+                window.speechSynthesis.cancel();
+                
+                const voices = window.speechSynthesis.getVoices();
+                // Filter for en-GB (British English)
+                const ukVoice = voices.find(v => v.lang === 'en-GB' || v.lang === 'en_GB') 
+                               || voices.find(v => v.lang.startsWith('en-GB'))
+                               || voices[0];
+
+                const createU = (t) => { 
+                    const u = new SpeechSynthesisUtterance(t); 
+                    u.voice = ukVoice; 
+                    u.lang = 'en-GB';
+                    u.rate = 0.8; 
+                    return u; 
+                };
+
+                window.speechSynthesis.speak(createU(word));
+                this.time.delayedCall(2000, () => { 
+                    if (this.currentWord === word || this.gameState === 'ended') {
+                        window.speechSynthesis.speak(createU(word));
+                    }
+                });
+            }
+
+            createBtn(x, y, label, callback) {
+                const btn = this.add.container(x, y);
+                const w = 360, h = 80;
+                const bg = this.add.graphics().fillStyle(0x3498DB, 1).fillRoundedRect(-w / 2, -h / 2, w, h, 25);
+                btn.setInteractive(new Phaser.Geom.Rectangle(-w / 2, -h / 2, w, h), Phaser.Geom.Rectangle.Contains);
+                btn.on('pointerdown', callback);
+                const txt = this.add.text(0, 0, label, { fontFamily: 'Arial', fontSize: '28px', color: '#FFF', fontWeight: 'bold' }).setOrigin(0.5);
+                btn.add([bg, txt]);
+                return btn;
+            }
+        }
+
+        // --- MAIN ---
+        const gameConfig = {
+            type: Phaser.AUTO,
+            width: CONFIG.width,
+            height: CONFIG.height,
+            parent: 'game-container',
+            backgroundColor: '#1A252F',
+            scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH },
+            scene: [StartScene, GameScene]
+        };
+        
+        // Fix for browser voice loading
+        window.speechSynthesis.onvoiceschanged = () => window.speechSynthesis.getVoices();
+        
+        new Phaser.Game(gameConfig);
+    </script>
+</body>
+</html>
